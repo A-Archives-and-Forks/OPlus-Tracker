@@ -9,6 +9,7 @@ import os
 import json
 import base64
 import time
+import argparse
 from datetime import datetime
 from typing import Dict, Optional
 
@@ -68,44 +69,35 @@ def decrypt_aes_gcm(cipher_b64: str, iv_b64: str, key: bytes) -> Optional[bytes]
     except Exception as e:
         return None
 
-# --- Helper Functions ---
-
-def print_usage():
-    print("\nUsage:")
-    print(f"  python3 {sys.argv[0]} <OTA_Prefix> <PrjNum> <DUID>")
-    print("\nConstraints:")
-    print("  <OTA_Prefix> : Must contain at least one '_' (e.g., PKX110_11.C)")
-    print("  <PrjNum>     : Must be exactly 5 digits (e.g., 24821)")
-    print("  <DUID>       : Must be a 64-character SHA256 string(Get it from *#6776#)")
-    print("\nExample:")
-    print(f"  python3 {sys.argv[0]} PKX110_11.C 24821 498A44DF1BEC4EB19FBCB3A870FCACB4EC7D424979CC9C517FE7B805A1937746")
-
 # --- Main Logic ---
 
 def main():
-    # 1. Argument Validation
-    if len(sys.argv) != 4:
-        print_usage()
-        sys.exit(1)
+    parser = argparse.ArgumentParser(
+        description='ColorOS Downgrade Query Tool',
+        epilog='Example: python3 downgrade_query.py PKX110_11.C 24821 a1b2c3d4 498A44DF1BEC4EB19FBCB3A870FCACB4EC7D424979CC9C517FE7B805A1937746 --debug 1'
+    )
+    parser.add_argument('ota_prefix', help='OTA Prefix, must contain at least one "_" (e.g., PKX110_11.C)')
+    parser.add_argument('prj_num', help='PrjNum, exactly 5 digits (e.g., 24821)')
+    parser.add_argument('sn_num', help='serialNo, check it on device (e.g., a1b2c3d4)')
+    parser.add_argument('duid', help='DUID, 64-character SHA256 string (get from *#6776#)')
+    parser.add_argument('--debug', type=int, choices=[0, 1], default=0,
+                        help='Debug mode: 1 to print metadata, 0 to disable (default: 0)')
 
-    ota_version = sys.argv[1].upper()
-    prj_num = sys.argv[2]
-    duid = sys.argv[3]
+    args = parser.parse_args()
 
-    # Validate Argument 1: OTA Prefix (Must have '_')
+    debug = args.debug
+    ota_version = args.ota_prefix.upper()
+    prj_num = args.prj_num
+    sn_num = args.sn_num
+    duid = args.duid
+
+    # Validate inputs
     if "_" not in ota_version:
-        print(f"\n❌ Error: Argument 1 (OTA_Prefix) '{ota_version}' must contain an underscore '_'.")
-        sys.exit(1)
-
-    # Validate Argument 2: PrjNum (Must be 5 digits)
+        parser.error(f"OTA_Prefix '{ota_version}' must contain an underscore '_'.")
     if not prj_num.isdigit() or len(prj_num) != 5:
-        print(f"\n❌ Error: Argument 2 (PrjNum) '{prj_num}' must be exactly 5 digits.")
-        sys.exit(1)
-
-    # Validate Argument 3: DUID (Must be 64 chars)
+        parser.error(f"PrjNum '{prj_num}' must be exactly 5 digits.")
     if len(duid) != 64:
-        print(f"\n❌ Error: Argument 3 (DUID) length is {len(duid)}, expected 64 characters.")
-        sys.exit(1)
+        parser.error(f"DUID length is {len(duid)}, expected 64 characters.")
 
     # Extract model from OTA prefix
     model = ota_version.split("_")[0]
@@ -122,11 +114,12 @@ def main():
     # Build request payload
     payload = {
         "model": model,
-        "nvCarrier": "10010111", 
+        "nvCarrier": "10010111",
         "prjNum": prj_num,
+        "serialNo": sn_num,
         "otaVersion": ota_version
     }
-    
+
     try:
         # Encrypt Header Key
         protected_key = get_protected_key(session_key)
@@ -156,15 +149,15 @@ def main():
     # Send Request
     try:
         resp = requests.post(URL, headers=headers, json=payload, timeout=20, verify=False)
-        
+
         if resp.status_code == 200:
             resp_json = resp.json()
-            
+
             # Handle special error code 1004
             if isinstance(resp_json, dict) and resp_json.get('code') == 1004:
                 print("DUID query GUID is empty")
                 return
-            
+
             # Handle Decryption
             final_data = None
             if "cipher" in resp_json:
@@ -184,31 +177,32 @@ def main():
                     pkg_list = final_data["data"].get("downgradeVoList")
                     if pkg_list:
                         has_data = True
-                        for pkg in pkg_list:
-                            # Format Timestamp
-                            pub_time_str = "N/A"
-                            ts = pkg.get('publishedTime')
-                            if ts:
-                                try:
-                                    dt_obj = datetime.fromtimestamp(ts / 1000.0)
-                                    pub_time_str = dt_obj.strftime('%Y-%m-%d %H:%M:%S')
-                                except:
-                                    pass
+                        for i, pkg in enumerate(pkg_list):
 
                             print("Fetch Info:")
                             print(f"• Link: {pkg.get('downloadUrl', 'N/A')}")
                             print(f"• Changelog: {pkg.get('versionIntroduction', 'N/A')}")
-                            print(f"• Published Time: {pub_time_str}")
                             print(f"• Version: {pkg.get('colorosVersion', '')} ({pkg.get('androidVersion', '')})")
                             print(f"• Ota Version: {pkg.get('otaVersion', 'N/A')}")
                             print(f"• MD5: {pkg.get('fileMd5', 'N/A')}")
+                            print(f"• File Size: {pkg.get('fileSize', 'N/A')} Byte ({pkg.get('fileSize')/1024/1024:.0f}M)")
+
+                            # Add blank line between packages
+                            if i < len(pkg_list) - 1 or debug:
+                                print()
+
+                # Print metadata only if debug=1 AND there are packages
+                if debug == 1 and has_data and final_data['data'].get('metaData'):
+                    metadata = final_data['data']['metaData']
+                    print("Metadata:")
+                    print(metadata)
 
                 if not has_data:
                     print("No Downgrade Package")
             else:
                 # Decryption failed or empty response
                 print("No Downgrade Package")
-        
+
         else:
             print(f"[!] Server returned HTTP {resp.status_code}")
 
